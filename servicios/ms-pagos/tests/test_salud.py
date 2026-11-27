@@ -46,6 +46,7 @@ def test_nivel_log_se_normaliza(monkeypatch):
 
 def test_prod_apaga_docs(monkeypatch):
     monkeypatch.setenv("PAGOS_ENTORNO", "prod")
+    monkeypatch.setenv("PAGOS_SEGURIDAD_ACTIVA", "true")
     assert Configuracion().docs_habilitada is False
 
 

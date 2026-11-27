@@ -10,8 +10,13 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Protocol
 
-from app.dominio import Autorizacion
-from app.errores import AutorizacionNoEncontrada, PagoRechazado, StockInsuficiente
+from app.dominio import Autorizacion, EstadoAutorizacion, Evento
+from app.errores import (
+    AutorizacionNoEncontrada,
+    LimiteFueraDeRango,
+    PagoRechazado,
+    StockInsuficiente,
+)
 from app.repositorios.base import AlmacenIdempotencia, RepositorioAutorizaciones
 
 DOS_DECIMALES = Decimal("0.01")
@@ -47,18 +52,23 @@ class ServicioAutorizaciones:
         repositorio: RepositorioAutorizaciones,
         idempotencia: AlmacenIdempotencia,
         monto_maximo: Decimal,
+        pagina_tamano_maximo: int = 100,
     ) -> None:
         self._catalogo = catalogo
         self._inventario = inventario
         self._repo = repositorio
         self._idem = idempotencia
         self._monto_maximo = monto_maximo
+        self._pagina_maxima = pagina_tamano_maximo
 
     async def autorizar(
-        self, solicitud: SolicitudAutorizacion, clave_idempotencia: str | None = None
+        self,
+        solicitud: SolicitudAutorizacion,
+        clave_idempotencia: str | None = None,
+        sub: str = "anonimo",
     ) -> ResultadoAutorizacion:
         if clave_idempotencia is None:
-            return ResultadoAutorizacion(await self._autorizar(solicitud), repetida=False)
+            return ResultadoAutorizacion(await self._autorizar(solicitud, sub), repetida=False)
 
         # El candado evita que dos reintentos simultáneos con la misma clave
         # pasen ambos la búsqueda y creen dos autorizaciones.
@@ -69,11 +79,11 @@ class ServicioAutorizaciones:
                 if previa is not None:
                     return ResultadoAutorizacion(previa, repetida=True)
 
-            autorizacion = await self._autorizar(solicitud)
+            autorizacion = await self._autorizar(solicitud, sub)
             await self._idem.registrar(clave_idempotencia, autorizacion.autorizacion_id)
             return ResultadoAutorizacion(autorizacion, repetida=False)
 
-    async def _autorizar(self, solicitud: SolicitudAutorizacion) -> Autorizacion:
+    async def _autorizar(self, solicitud: SolicitudAutorizacion, sub: str) -> Autorizacion:
         precio, disponible = await self._consultar_dependencias(solicitud)
 
         # Regla 1: no se autoriza lo que no hay (solo si nadie reservó antes).
@@ -95,6 +105,10 @@ class ServicioAutorizaciones:
             reserva_id=solicitud.reserva_id,
         )
         await self._repo.guardar(autorizacion)
+        # Auditoría: quién autorizó y cuándo (autorizada_por).
+        await self._repo.agregar_evento(
+            Evento(autorizacion.autorizacion_id, EstadoAutorizacion.AUTORIZADA, sub)
+        )
         return autorizacion
 
     async def _consultar_dependencias(
@@ -125,8 +139,30 @@ class ServicioAutorizaciones:
             raise AutorizacionNoEncontrada(autorizacion_id)
         return autorizacion
 
-    async def anular(self, autorizacion_id: str) -> Autorizacion:
+    async def listar(
+        self,
+        estado: EstadoAutorizacion | None = None,
+        sku: str | None = None,
+        limite: int = 20,
+        desplazamiento: int = 0,
+    ) -> tuple[list[Autorizacion], int]:
+        if not 1 <= limite <= self._pagina_maxima:
+            raise LimiteFueraDeRango(limite, self._pagina_maxima)
+        return await self._repo.listar(estado, sku, limite, desplazamiento)
+
+    async def eventos(self, autorizacion_id: str) -> list[Evento]:
+        await self.obtener(autorizacion_id)  # 404 si no existe
+        return await self._repo.eventos(autorizacion_id)
+
+    async def anular(self, autorizacion_id: str, sub: str = "anonimo") -> Autorizacion:
+        """Un pago no se borra: se anula y queda constancia de quién y cuándo.
+
+        Idempotente: anular dos veces devuelve el mismo estado y un solo evento.
+        """
         autorizacion = await self.obtener(autorizacion_id)
-        autorizacion.anular()
-        await self._repo.guardar(autorizacion)
+        if autorizacion.anular():
+            await self._repo.guardar(autorizacion)
+            await self._repo.agregar_evento(
+                Evento(autorizacion_id, EstadoAutorizacion.ANULADA, sub)  # anulada_por
+            )
         return autorizacion

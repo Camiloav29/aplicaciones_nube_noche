@@ -11,6 +11,16 @@ Servicio **core con llamadas salientes**: autoriza el pago de un pedido antes de
 
 ## Estado
 
+### Parcial 2 (en curso)
+
+- [x] D1 · CRUD: listado filtrado con `X-Total-Count`, `/eventos` de auditoría, anulación idempotente con un solo evento y `DELETE` → `405` con `Allow`
+- [x] D2 · Persistencia: repositorio SQL (SQLModel + SQLite) para autorizaciones, eventos y claves de idempotencia; la idempotencia sobrevive al reinicio; `/health/ready` toca la base
+- [x] D3 · Reintento con jitter solo en GET (tenacity), cortocircuito por dependencia (pybreaker), mamparo, readiness registrada en Consul
+- [ ] D4 · Observabilidad (OpenTelemetry, métricas, SLO)
+- [x] D5 · Seguridad: JWT RS256 contra el JWKS de Keycloak, ámbitos `pagos:*`, `sub` del token en los eventos, token del usuario reenviado a inventario
+
+### Parcial 1
+
 - [x] Esqueleto en capas, `/health`, `/diagnostico`, `/openapi.json`, `/docs`
 - [x] Configuración con `pydantic-settings` y fallo temprano
 - [x] Cliente `httpx.AsyncClient` único en el `lifespan` con los cuatro timeouts y límites
@@ -27,7 +37,11 @@ Servicio **core con llamadas salientes**: autoriza el pago de un pedido antes de
 | GET | `/health`, `/diagnostico` | 200 | — |
 | POST | `/api/v1/autorizaciones` (`sku` 3–20, `unidades` 1–1000, `medio_pago` ∈ `tarjeta`/`pse`/`efectivo`, `reserva_id` opcional). Cabecera opcional `Idempotency-Key` | 201 + `Location` | 402, 404, 409, 422, 502, 503, 504 |
 | GET | `/api/v1/autorizaciones/{autorizacion_id}` | 200 | 404 |
-| PUT | `/api/v1/autorizaciones/{autorizacion_id}/anulacion` | 200 `estado:"ANULADA"` (idempotente) | 404 |
+| PUT | `/api/v1/autorizaciones/{autorizacion_id}/anulacion` | 200 `estado:"ANULADA"` (idempotente, un solo evento) | 404 |
+| GET | `/api/v1/autorizaciones?estado=&sku=&limite=&desplazamiento=` | 200 + `X-Total-Count` (más recientes primero) | 422 |
+| GET | `/api/v1/autorizaciones/{autorizacion_id}/eventos` | 200 historial `[{estado, fecha, sub}]` | 404 |
+| DELETE | `/api/v1/autorizaciones/{autorizacion_id}` | — | 405 con `Allow: GET` (los pagos no se borran, se anulan) |
+| GET | `/health/live` · `/health/ready` | 200 (`ready` toca la base) | 503 si la base no responde |
 
 Dependencias consumidas: `GET {PAGOS_URL_CATALOGO}/productos/{sku}` (campo `precio`) y `GET {PAGOS_URL_INVENTARIO}/existencias/{sku}` (campo `disponible`). Con `reserva_id` solo se consulta el catálogo.
 
@@ -45,6 +59,31 @@ Dependencias consumidas: `GET {PAGOS_URL_CATALOGO}/productos/{sku}` (campo `prec
 | Conectó pero no respondió en 3 s | `504 {"detail":"<servicio> no respondio"}` |
 | Respondió 5xx | `502 {"detail":"<servicio> respondio mal"}` |
 | Respondió 404 | `404 {"detail":"No existe el producto con SKU X"}` |
+
+## Ámbitos de seguridad
+
+Audiencia `mercadoandino-api`, emisor `http://localhost:8090/realms/mercadoandino`, algoritmo fijado a `RS256` (se rechazan `alg=none` y HS256).
+
+| Ámbito | Operaciones que protege |
+|---|---|
+| `pagos:autorizar` | `POST /api/v1/autorizaciones` |
+| `pagos:leer` | `GET /api/v1/autorizaciones`, `GET /{id}`, `GET /{id}/eventos` |
+| `pagos:anular` | `PUT /api/v1/autorizaciones/{id}/anulacion` |
+| (público) | `/health`, `/health/live`, `/health/ready`, `/diagnostico`, `/docs` |
+
+- Sin token o con token inválido → `401` con `WWW-Authenticate`. Sin el ámbito → `403 {"detail":"Se requiere el ambito pagos:..."}`.
+- `autorizada_por` y `anulada_por` (campo `sub` de `/eventos`) salen de la reclamación `sub` del token.
+- El token del usuario se reenvía **solo** a ms-inventario (exige `inventario:leer`); catálogo es público. Si inventario lo rechaza → `403 "ms-inventario rechazó el acceso con el token del usuario"`.
+- `PAGOS_SEGURIDAD_ACTIVA=false` solo se acepta con `PAGOS_ENTORNO` `local` o `test`: en `dev` o `prod` el servicio no arranca.
+
+## Resiliencia
+
+| Mecanismo | Comportamiento |
+|---|---|
+| Reintento (tenacity) | Solo en los GET a catálogo e inventario, solo ante errores de red; hasta `PAGOS_REINTENTOS_MAX` intentos con espera exponencial + jitter; todo dentro de un presupuesto de `PAGOS_TIMEOUT_READ` (3 s) |
+| Cortocircuito (pybreaker) | Uno **por dependencia**. Tras `PAGOS_BREAKER_FALLOS` fallos (red, timeout o 5xx; nunca 4xx) responde `503 "<servicio> no disponible (circuito abierto)"` en milisegundos con `Retry-After`; se cierra tras `PAGOS_BREAKER_RESET_SEGUNDOS` |
+| Mamparo | Máximo `PAGOS_MAMPARO_MAX_CONCURRENTES` autorizaciones simultáneas; si está lleno → `503` + `Retry-After: 1` |
+| Consul | Si hay `CONSUL_URL`, se registra al arrancar con la comprobación **`/health/ready`** e id `nombre-host-puerto`, y se cancela al apagar. Si Consul no responde, el servicio arranca igual |
 
 ## Estructura
 
@@ -96,6 +135,15 @@ docker run --rm -p 8014:8014 -e PUERTO_SERVICIO=8014 ms-pagos
 | Variable | Defecto | Descripción |
 |---|---|---|
 | `PUERTO_SERVICIO` (o `PAGOS_PUERTO`) | `8004` | Puerto de escucha; no está fijo en el código ni en el `Dockerfile` |
+| `PAGOS_TIPO_REPOSITORIO` | `sql` | `sql` o `memoria` (las pruebas usan `memoria`) |
+| `PAGOS_URL_BD` | `sqlite:///./data/ms-pagos.db` | Base propia de ms-pagos (carpeta `data/` ignorada por Git) |
+| `PAGOS_PAGINA_TAMANO_MAXIMO` | `100` | Tope de `limite` en el listado (1–200) |
+| `PAGOS_SEGURIDAD_ACTIVA` | `true` | Valida tokens. `false` solo en `local`/`test` |
+| `PAGOS_JWKS_URL` · `PAGOS_EMISOR` · `PAGOS_AUDIENCIA` | los del realm `mercadoandino` | Validación del JWT |
+| `PAGOS_REINTENTOS_MAX` | `3` | 1 a 5 |
+| `PAGOS_BREAKER_FALLOS` · `PAGOS_BREAKER_RESET_SEGUNDOS` | `5` · `30` | Cortocircuito |
+| `PAGOS_MAMPARO_MAX_CONCURRENTES` | `20` | Mamparo |
+| `CONSUL_URL` · `NOMBRE_SERVICIO` · `HOST_ANUNCIADO` · `PESO_SERVICIO` | vacío · `ms-pagos` · `ms-pagos` · `1` | Registro en Consul (sin `CONSUL_URL` no se registra) |
 | `PAGOS_ENTORNO` | `local` | `local`, `dev`, `test` o `prod` (en `prod` se apaga `/docs`) |
 | `PAGOS_NIVEL_LOG` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` (se normaliza a mayúsculas) |
 | `PAGOS_DOCS_HABILITADA` | `true` | Publica `/docs` |
@@ -107,6 +155,77 @@ docker run --rm -p 8014:8014 -e PUERTO_SERVICIO=8014 ms-pagos
 | `PAGOS_TIMEOUT_CONNECT` / `_READ` / `_WRITE` / `_POOL` | `2.0` / `3.0` / `2.0` / `1.0` | Relojes del cliente HTTP (segundos) |
 
 Un valor inválido (por ejemplo `PAGOS_NIVEL_LOG=CHISME` o `PAGOS_MONTO_MAXIMO=0`) impide el arranque con `ValidationError`.
+
+## Evidencia Parcial 2 · Seguridad y resiliencia
+
+Servidor real con `PAGOS_SEGURIDAD_ACTIVA=true`, un JWKS local que imita a Keycloak y tokens RS256 firmados para tres usuarios.
+
+```text
+# Sin token
+HTTP/1.1 401 Unauthorized
+www-authenticate: Bearer
+{"detail":"Falta la cabecera Authorization: Bearer"}
+
+# luis.auditor (solo pagos:leer) intenta autorizar
+{"detail":"Se requiere el ambito pagos:autorizar"}                     HTTP 403
+
+# ana.cliente (pagos:autorizar)
+{"autorizacion_id":"8d556755-...","estado":"AUTORIZADA", ...}             HTTP 201
+
+# omar.operador anula → HTTP 200. Eventos (autorizada_por / anulada_por):
+[{"estado":"AUTORIZADA","sub":"ana.cliente", ...},{"estado":"ANULADA","sub":"omar.operador", ...}]
+```
+
+Se apaga ms-inventario con `PAGOS_BREAKER_FALLOS=3` y `PAGOS_BREAKER_RESET_SEGUNDOS=10`:
+
+```text
+# curl 1   HTTP 503 en 0.87 s   {"detail":"ms-inventario no disponible"}                      retry-after: 5
+# curl 2   HTTP 503 en 0.91 s   {"detail":"ms-inventario no disponible"}                      retry-after: 5
+# curl 3   HTTP 503 en 0.78 s   {"detail":"ms-inventario no disponible (circuito abierto)"}   retry-after: 10
+# curl 4   HTTP 503 en 0.004 s  {"detail":"ms-inventario no disponible (circuito abierto)"}   retry-after: 10
+# se reenciende ms-inventario y pasan 10 s
+# curl 5   HTTP 201 en 0.02 s   circuito cerrado de nuevo
+```
+
+Con el circuito cerrado y la dependencia caída responde en < 1 s (presupuesto 4 s); con el circuito abierto, en milisegundos y sin tocar la red.
+
+> Nota sobre `verificar_parcial2.sh`: si se ejecuta en una copia local que tiene `servicios/ms-pagos/.venv`, marca un falso `[ERROR]` en `jwt/jwks_client.py` (código de la librería PyJWT, no del servicio). `.venv` está en `.gitignore` y no se versiona; en una copia limpia la regla da `[OK]`.
+
+## Evidencia Parcial 2 · CRUD y persistencia
+
+Servidor real con SQLite y dependencias simuladas (`scripts/dependencias_simuladas.py`).
+
+```text
+# 1) Autorizar con Idempotency-Key
+POST /api/v1/autorizaciones  Idempotency-Key: pedido-p2-001
+{"autorizacion_id":"0a793eca-a57e-4d10-8103-5f71150de124", ..., "estado":"AUTORIZADA"}   HTTP 201
+
+# 2) Se detiene el proceso y se vuelve a arrancar (memoria vacía, misma base)
+
+# 3) Misma clave tras el reinicio → mismo autorizacion_id, sin volver a cobrar
+HTTP/1.1 201 Created
+idempotent-replayed: true
+{"autorizacion_id":"0a793eca-a57e-4d10-8103-5f71150de124", ...}
+
+# 4) Listado filtrado
+GET /api/v1/autorizaciones?sku=CAF-001&limite=10      HTTP 200   x-total-count: 1
+
+# 5) Anular dos veces → 200 y 200, estado ANULADA
+
+# 6) Eventos: un solo ANULADA
+[{"estado":"AUTORIZADA","fecha":"2026-11-26T00:04:18.947466Z","sub":"anonimo"},
+ {"estado":"ANULADA","fecha":"2026-11-26T00:04:25.049996Z","sub":"anonimo"}]
+
+# 7) DELETE
+HTTP/1.1 405 Method Not Allowed
+allow: GET
+{"detail":"Los pagos no se borran: use PUT /api/v1/autorizaciones/0a79.../anulacion"}
+
+# 8) Readiness
+{"estado":"lista","servicio":"ms-pagos"}   HTTP 200
+```
+
+`sub` vale `anonimo` hasta que se active la validación de tokens (D5); entonces será el usuario del JWT.
 
 ## Evidencia (Laboratorio 3)
 
@@ -176,7 +295,7 @@ PUT /api/v1/autorizaciones/{id}/anulacion  → 200 "estado":"ANULADA"   (dos vec
 
 ```text
 $ uv run pytest -q
-31 passed
+68 passed
 ```
 
 Cubren: 201, 402, 404, 409, 422, idempotencia, GET, anulación idempotente, 502/503/504 con `httpx.MockTransport`, ejecución en paralelo (`gather`) y 503 en menos de 4 s contra un puerto real cerrado.
