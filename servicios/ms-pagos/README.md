@@ -16,7 +16,7 @@ Servicio **core con llamadas salientes**: autoriza el pago de un pedido antes de
 - [x] D1 · CRUD: listado filtrado con `X-Total-Count`, `/eventos` de auditoría, anulación idempotente con un solo evento y `DELETE` → `405` con `Allow`
 - [x] D2 · Persistencia: repositorio SQL (SQLModel + SQLite) para autorizaciones, eventos y claves de idempotencia; la idempotencia sobrevive al reinicio; `/health/ready` toca la base
 - [x] D3 · Reintento con jitter solo en GET (tenacity), cortocircuito por dependencia (pybreaker), mamparo, readiness registrada en Consul
-- [ ] D4 · Observabilidad (OpenTelemetry, métricas, SLO)
+- [x] D4 · Observabilidad: registros JSON correlacionados y censurados, trazas OpenTelemetry con tramo manual `pagos.autorizar`, tres métricas en `/metrics`, SLI/SLO
 - [x] D5 · Seguridad: JWT RS256 contra el JWKS de Keycloak, ámbitos `pagos:*`, `sub` del token en los eventos, token del usuario reenviado a inventario
 
 ### Parcial 1
@@ -59,6 +59,26 @@ Dependencias consumidas: `GET {PAGOS_URL_CATALOGO}/productos/{sku}` (campo `prec
 | Conectó pero no respondió en 3 s | `504 {"detail":"<servicio> no respondio"}` |
 | Respondió 5xx | `502 {"detail":"<servicio> respondio mal"}` |
 | Respondió 404 | `404 {"detail":"No existe el producto con SKU X"}` |
+
+## Observabilidad
+
+| Señal | Qué se emite | Dónde se ve |
+|---|---|---|
+| Registros | JSON por salida estándar con `servicio`, `request_id`, `trace_id`, `span_id`, `ruta`, `estado`, `duracion_ms`. Se respeta el `X-Request-Id` recibido o se crea uno, y se devuelve en la respuesta. Un filtro reemplaza por `***` tokens, `authorization`, `tarjeta`, `cvv`, documentos, correos y teléfonos | Loki |
+| Trazas | OpenTelemetry con `service.name=ms-pagos`, `service.version=2.0.0`, `deployment.environment=<entorno>`. Tramo del servidor → tramo manual **`pagos.autorizar`** (atributos `pago.medio_pago`, `pago.unidades`, `pago.resultado`...) → tramos hijos de las llamadas a catálogo e inventario (httpx instrumentado, propaga `traceparent`). Se exportan por OTLP/gRPC si hay `PAGOS_OTLP_ENDPOINT` | Tempo |
+| Métricas | Las de HTTP de OpenTelemetry (`http_server_request_duration_seconds`, etiquetadas con la plantilla `http_route`, no con el id) y las tres propias: `pagos_autorizaciones_total{resultado}` (contador), `pagos_autorizacion_duracion_segundos` (histograma, fronteras en segundos con 0,3 s), `pagos_autorizaciones_en_curso` (sube y baja). `resultado` ∈ `autorizada`, `repetida`, `rechazada`, `sin_stock`, `no_encontrado`, `error_dependencia`: nunca `sku`, ids ni usuarios | `GET /metrics` → Prometheus |
+
+## SLI y SLO
+
+| SLI | Cómo se mide (PromQL) | SLO (30 días) | Presupuesto de error |
+|---|---|---|---|
+| Disponibilidad: proporción de autorizaciones que no terminan en 5xx | `1 - sum(rate(http_server_request_duration_seconds_count{http_route="/api/v1/autorizaciones",http_response_status_code=~"5.."}[30d])) / sum(rate(http_server_request_duration_seconds_count{http_route="/api/v1/autorizaciones"}[30d]))` | **99,8 %** | (1 − 0,998) × 43 200 min = **86,4 min/mes** |
+| Latencia: proporción de autorizaciones resueltas en menos de 300 ms | `sum(rate(pagos_autorizacion_duracion_segundos_bucket{le="0.3"}[30d])) / sum(rate(pagos_autorizacion_duracion_segundos_count[30d]))` | **95 %** | 5 % de las autorizaciones pueden superar 300 ms |
+
+- **Por qué 99,8 % y no más:** es el valor acordado con A06 (`docs/DISPONIBILIDAD.md` §7) y con A11 (`docs/SLO.md`). ms-pagos depende en serie de catálogo (99,95 %) e inventario (99,9 %): sus dependencias solas dan 0,9995 × 0,999 ≈ 99,85 %, así que prometer más que eso sería prometer lo que no controlamos.
+- **Por qué 300 ms y no 800 ms:** ms-pagos no llama a ninguna pasarela externa (autoriza con `PAGOS_MONTO_MAXIMO`); medido en local tarda 20–40 ms. Ver `docs/SLO.md` §2.
+- **Qué cuenta como malo:** un 503 por circuito abierto **sí** consume presupuesto (el cliente no pudo pagar). Un 402, 404 o 409 **no**: son respuestas correctas del negocio.
+- **Si se agota el presupuesto:** se congelan los despliegues de funcionalidades y el equipo prioriza la confiabilidad (alerta sugerida: consumo del 50 % del presupuesto en 7 días).
 
 ## Ámbitos de seguridad
 
@@ -140,6 +160,7 @@ docker run --rm -p 8014:8014 -e PUERTO_SERVICIO=8014 ms-pagos
 | `PAGOS_PAGINA_TAMANO_MAXIMO` | `100` | Tope de `limite` en el listado (1–200) |
 | `PAGOS_SEGURIDAD_ACTIVA` | `true` | Valida tokens. `false` solo en `local`/`test` |
 | `PAGOS_JWKS_URL` · `PAGOS_EMISOR` · `PAGOS_AUDIENCIA` | los del realm `mercadoandino` | Validación del JWT |
+| `PAGOS_OTLP_ENDPOINT` | vacío | Collector OTLP/gRPC (p. ej. `http://otel-collector:4317`). Vacío: las trazas se generan (los registros llevan `trace_id`) pero no se exportan |
 | `PAGOS_REINTENTOS_MAX` | `3` | 1 a 5 |
 | `PAGOS_BREAKER_FALLOS` · `PAGOS_BREAKER_RESET_SEGUNDOS` | `5` · `30` | Cortocircuito |
 | `PAGOS_MAMPARO_MAX_CONCURRENTES` | `20` | Mamparo |
@@ -155,6 +176,39 @@ docker run --rm -p 8014:8014 -e PUERTO_SERVICIO=8014 ms-pagos
 | `PAGOS_TIMEOUT_CONNECT` / `_READ` / `_WRITE` / `_POOL` | `2.0` / `3.0` / `2.0` / `1.0` | Relojes del cliente HTTP (segundos) |
 
 Un valor inválido (por ejemplo `PAGOS_NIVEL_LOG=CHISME` o `PAGOS_MONTO_MAXIMO=0`) impide el arranque con `ValidationError`.
+
+## Evidencia Parcial 2 · Observabilidad
+
+Servidor real, cuatro autorizaciones (2 autorizadas, 1 rechazada por monto, 1 sin stock). Línea de registro de la primera, enviada con `X-Request-Id: demo-p2-001`:
+
+```json
+{"ruta": "/api/v1/autorizaciones", "metodo": "POST", "estado": 201, "duracion_ms": 35.45, "event": "peticion",
+ "trace_id": "ad16f920b9c35352623362f04bce07ff", "servicio": "ms-pagos", "span_id": "ca0ce143accae305",
+ "request_id": "demo-p2-001", "level": "info", "timestamp": "2026-11-28T00:04:15.407427Z"}
+```
+
+`curl -s localhost:8004/metrics | grep ^pagos_` (se omiten las demás fronteras del histograma):
+
+```text
+pagos_autorizaciones_en_curso{} 0.0
+pagos_autorizaciones_total{resultado="autorizada"} 2.0
+pagos_autorizaciones_total{resultado="rechazada"} 1.0
+pagos_autorizaciones_total{resultado="sin_stock"} 1.0
+pagos_autorizacion_duracion_segundos_bucket{le="0.3",resultado="autorizada"} 2.0
+pagos_autorizacion_duracion_segundos_count{resultado="autorizada"} 2.0
+pagos_autorizacion_duracion_segundos_sum{resultado="autorizada"} 0.0426
+```
+
+Árbol de tramos de una autorización (mismo `trace_id`; lo verifica `tests/test_observabilidad_p2.py::test_traza_completa_pagos_catalogo_inventario`):
+
+```text
+POST /api/v1/autorizaciones                       7.0 ms   http.status_code=201
+└─ pagos.autorizar                                2.0 ms   pago.medio_pago=tarjeta pago.unidades=2 pago.resultado=autorizada
+   ├─ GET http://localhost:8001/api/v1/productos/CAF-001     200
+   └─ GET http://localhost:8002/api/v1/existencias/CAF-001   200
+```
+
+Con `docker compose -f docker-compose.yml -f compose.obs.yaml up` (A12) y `PAGOS_OTLP_ENDPOINT=http://otel-collector:4317`, la misma traza se consulta en Tempo (Grafana :3000).
 
 ## Evidencia Parcial 2 · Seguridad y resiliencia
 
@@ -295,7 +349,7 @@ PUT /api/v1/autorizaciones/{id}/anulacion  → 200 "estado":"ANULADA"   (dos vec
 
 ```text
 $ uv run pytest -q
-68 passed
+78 passed
 ```
 
 Cubren: 201, 402, 404, 409, 422, idempotencia, GET, anulación idempotente, 502/503/504 con `httpx.MockTransport`, ejecución en paralelo (`gather`) y 503 en menos de 4 s contra un puerto real cerrado.

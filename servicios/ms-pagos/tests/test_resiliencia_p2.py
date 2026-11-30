@@ -139,3 +139,34 @@ def test_mamparo_lleno_responde_503_con_retry_after(cliente_con, monkeypatch):
     r = c.post(URL, json=VALIDA)
     assert r.status_code == 503
     assert r.headers["Retry-After"] == "1"
+
+
+def test_conexion_lenta_que_falla_agota_presupuesto_y_responde_503(cliente_con, monkeypatch):
+    """Como en Windows: cada intento tarda en rechazar la conexión. Aunque se agote
+    el presupuesto, la causa es «no se pudo conectar» → 503, no 504."""
+    monkeypatch.setenv("PAGOS_TIMEOUT_READ", "1.0")  # presupuesto total de 1 s
+
+    async def conexion_lenta(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8002:
+            await asyncio.sleep(0.45)
+            raise httpx.ConnectTimeout("timed out", request=request)
+        return dependencias_sanas(request)
+
+    inicio = time.perf_counter()
+    r = cliente_con(conexion_lenta).post(URL, json=VALIDA)
+    assert r.status_code == 503
+    assert r.json()["detail"] == "ms-inventario no disponible"
+    assert time.perf_counter() - inicio < 2
+
+
+def test_lectura_lenta_agota_presupuesto_y_responde_504(cliente_con, monkeypatch):
+    monkeypatch.setenv("PAGOS_TIMEOUT_READ", "0.5")
+
+    async def lectura_lenta(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8002:
+            await asyncio.sleep(2)
+        return dependencias_sanas(request)
+
+    r = cliente_con(lectura_lenta).post(URL, json=VALIDA)
+    assert r.status_code == 504
+    assert r.json()["detail"] == "ms-inventario no respondio"

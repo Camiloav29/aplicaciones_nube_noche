@@ -43,6 +43,10 @@ class Configuracion(BaseSettings):
     emisor: str = "http://localhost:8090/realms/mercadoandino"
     audiencia: str = "mercadoandino-api"
 
+    # Observabilidad (Parcial 2, semana 6). Vacío = las trazas no se exportan
+    # (igual se generan, para que los registros lleven trace_id).
+    otlp_endpoint: str | None = None
+
     # Resiliencia (Parcial 2, semana 5)
     reintentos_max: int = Field(default=3, ge=1, le=5)
     breaker_fallos: int = Field(default=5, ge=1)

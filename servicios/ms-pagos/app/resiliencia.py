@@ -81,10 +81,16 @@ async def consultar_con_resiliencia(
         reraise=True,
     )
 
+    ultimo_error: list[BaseException] = []  # el error del último intento fallido
+
     async def intentar() -> T:
         async for intento in reintentos:
             with intento:
-                return await operacion()
+                try:
+                    return await operacion()
+                except Exception as exc:
+                    ultimo_error.append(exc)
+                    raise
         raise AssertionError("inalcanzable")  # pragma: no cover
 
     reintentar_en = max(1, round(breaker.reset_timeout))
@@ -96,7 +102,16 @@ async def consultar_con_resiliencia(
         raise DependenciaNoDisponible(
             servicio, circuito_abierto=True, reintentar_en=reintentar_en
         ) from exc
-    except (TimeoutError, httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
+    except TimeoutError as exc:
+        # Se acabó el presupuesto. El código depende de POR QUÉ fallaban los intentos:
+        # si nunca se logró conectar es «no disponible» (503), no «lento» (504).
+        # Pasa en Windows, donde un puerto cerrado tarda ~2 s en rechazar la conexión.
+        if ultimo_error and isinstance(
+            ultimo_error[-1], (httpx.ConnectError, httpx.ConnectTimeout)
+        ):
+            raise DependenciaNoDisponible(servicio) from exc
+        raise DependenciaSinRespuesta(servicio) from exc
+    except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
         raise DependenciaSinRespuesta(servicio) from exc
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as exc:
         raise DependenciaNoDisponible(servicio) from exc
