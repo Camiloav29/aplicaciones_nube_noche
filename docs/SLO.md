@@ -89,3 +89,14 @@ Ningún servicio individual baja de 99,8 %, pero el cliente ve 99,45 %: **cada e
 Si ms-pagos pasara de 99,8 % a **99,9 %**: (1 − 0,999) × 43 200 = **43,2 min/mes**. El presupuesto baja de 86,4 a 43,2 minutos, una reducción del 50 %. Con la cadena actual ms-pagos no podría cumplirlo: sus dependencias solas ya dan ≈ 99,85 %, menos que 99,9 %. Habría que subir primero la disponibilidad de catálogo o inventario.
 
 Si en cambio bajara a 99,5 %: 216 min/mes, y la cadena caería a ≈ 0,99152 → ≈ 366 min/mes.
+
+## 6. Verificación con la medición real (Proyecto final)
+
+Un SLO sin medición es una promesa. Para cada servicio se mide en el clúster kind, con carga de **Locust dentro del clúster** (pasa por el Service y reparte entre las 3 réplicas), y se calcula el SLI con la **misma fórmula** de las consultas PromQL de la sección 2, sumando el `/metrics` de las réplicas.
+
+**Cómo leer los números:** se reportan p50, p95 y p99 con la carga y la duración, nunca el promedio (oculta la cola que sufre el usuario). Una ventana de minutos no mide un SLO de 30 días: lo que demuestra es que, **con esa carga**, el servicio está dentro de su objetivo y cuánto margen le queda.
+
+| Servicio | SLO (disponibilidad · latencia) | Carga | p50 | p95 | p99 | Fallos | ¿Cumple? | Evidencia |
+|---|---|---|---|---|---|---|---|---|
+| ms-pagos | 99,8 % · p95 < 300 ms | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | `servicios/ms-pagos/evidencias/06-locust-resumen.txt`, `06-sli-metricas.txt` |
+| ms-catalogo, ms-inventario, ms-pedidos, bff-web, ms-confiabilidad | sección 2 | — | — | — | — | — | 🟡 pendiente de cada dueño (F5 de su ficha) | — |

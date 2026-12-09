@@ -1,6 +1,6 @@
 # Seguridad de la plataforma MercadoAndino v2
 
-Autor: Andrés Camilo Cortés Vela (A11) · Revisado contra el código el 28 de noviembre de 2026.
+Autor: Andrés Camilo Cortés Vela (A11) · Revisado contra el código el 28 de noviembre de 2026; §5 (contenedor y Kubernetes) agregada el 6 de diciembre para el Proyecto final.
 
 Tokens: JWT **RS256** emitidos por Keycloak (`http://localhost:8090/realms/mercadoandino`), audiencia `mercadoandino-api`, permisos en la reclamación `scope`. Cada servicio valida el token por sí mismo (confianza cero, [ADR-005](arquitectura/adr/ADR-005-jwt-rs256-jwks.md)).
 
@@ -74,3 +74,20 @@ Si un secreto llega a Git, **borrar el archivo no basta**: queda en el historial
 | Nombre de la excepción en errores técnicos | Correos y teléfonos |
 
 Mecanismo: procesador de structlog que reemplaza por `***` cualquier clave sensible (`servicios/ms-pagos/app/observabilidad.py`, `CLAVES_PROHIBIDAS`). Verificado por `tests/test_observabilidad_p2.py::test_datos_prohibidos_se_censuran`.
+
+## 5. Modelo de amenazas del contenedor y de Kubernetes (Proyecto final)
+
+Con el sistema en un clúster aparecen superficies que no existían en Compose: la imagen, el usuario del contenedor, los Secret, la red entre pods y la API de Kubernetes. Se usa STRIDE por activo; cada mitigación cita dónde verificarla.
+
+| # | Activo | Amenaza (STRIDE) | Escenario en MercadoAndino | Mitigación | Evidencia | Estado |
+|---|---|---|---|---|---|---|
+| K1 | **Usuario del contenedor** | Elevación de privilegios | Una vulnerabilidad de ejecución remota en una dependencia da shell como root, que puede escribir en el sistema de archivos o abusar de capacidades del kernel | `USER 10001` en la imagen; `runAsNonRoot`, `runAsUser: 10001`, `allowPrivilegeEscalation: false`, `capabilities: drop [ALL]`, `readOnlyRootFilesystem: true` (solo `/tmp` en `emptyDir`), `seccompProfile: RuntimeDefault` | `servicios/ms-pagos/Dockerfile`; `k8s/deployment.yaml`; `docker run --rm --entrypoint id IMG -u` → `10001` (`evidencias/01-imagen.txt`) | ✅ ms-pagos |
+| K2 | **Secretos** | Divulgación de información | La contraseña de la base queda en Git, en una capa de la imagen (`ENV`/`COPY .env`) o en el manifiesto | La imagen no lleva secretos (`.dockerignore` excluye `.env*`; `docker history` sin coincidencias); el `Secret` se crea en el clúster con una contraseña aleatoria (`make secretos`) y solo se versiona una plantilla; el CI usa PostgreSQL efímero sin contraseña | `evidencias/01-imagen.txt` (búsqueda en `docker history`); `k8s/plantillas/secret.ejemplo.yaml`; `Makefile` | ✅ |
+| K3 | **Secretos en el clúster** | Divulgación | Un `Secret` está en **base64, no cifrado**: quien pueda leer Secret del namespace (o etcd) ve la contraseña | `automountServiceAccountToken: false` (el pod no puede consultar la API); en producción: cifrado de etcd en reposo y un gestor externo (extensión de A07) | `k8s/deployment.yaml` | ⚠️ aceptado en kind; deuda declarada |
+| K4 | **Red entre pods** | Manipulación / divulgación | Por omisión cualquier pod habla con cualquier otro: un pod comprometido de confiabilidad podría llamar a `pagos-db:5432` | Una base por servicio con credencial propia (ADR-004); cada servicio valida el JWT (confianza cero, ADR-005), así que el acceso por red no basta para operar | `servicios/ms-pagos/app/seguridad.py` | ⚠️ falta `NetworkPolicy` (solo ms-pagos → pagos-db): deuda declarada |
+| K5 | **Imágenes y cadena de suministro** | Manipulación | Se despliega una imagen con CVE críticas, o una etiqueta mutable (`latest`) cambia por debajo | Versión fija (`1.0.0`) y **SHA del commit** desde CI; trivy detiene el flujo con CVE CRITICAL/HIGH con parche; `pip-audit` sobre las dependencias de Python; `uv.lock` con `--frozen` | `.github/workflows/ms-pagos.yml` (trivy, pip-audit) | ✅ ms-pagos |
+| K6 | **Disponibilidad del pod** | Denegación de servicio | Un pod sin límites consume la memoria del nodo y tumba a los demás; o una ráfaga agota las conexiones | `requests`/`limits` en todos los contenedores (OOMKilled solo afecta al pod culpable); mamparo de 20 autorizaciones; `PodDisruptionBudget` `minAvailable: 2`; límite de tasa en el perímetro (A09) | `k8s/deployment.yaml`, `k8s/pdb.yaml` | ✅ ms-pagos · ⚠️ perímetro (A09) |
+| K7 | **Sondas** | Denegación de servicio (autoinfligida) | Una liveness que consulta la base reinicia las 3 réplicas cuando la base tarda | Liveness solo del proceso; la base en readiness (ADR-011) | `evidencias/08-readiness.txt`: base caída → `NotReady`, `REINICIOS` sin cambio | ✅ |
+| K8 | **API de Kubernetes / RBAC** | Elevación | Un desarrollador con `cluster-admin` en el clúster compartido borra el namespace o lee todos los Secret | Fuera del alcance de kind (un solo usuario); en producción, RBAC por namespace y solo el CI despliega | — | ⚠️ deuda declarada |
+
+**Amenaza abierta más importante:** K4 (sin `NetworkPolicy`). Hoy la mitiga la confianza cero (cada servicio valida el token) y una credencial de base por servicio, pero cualquier pod del namespace puede abrir una conexión TCP a `pagos-db`. Se deja abierta a propósito y declarada: una política sin una prueba que demuestre que el CNI del clúster la aplica sería seguridad solo en papel. El paso siguiente es agregar la política «solo `app: ms-pagos` entra a `pagos-db:5432`» y una verificación en `e2e-k8s.sh` que intente conectarse desde otro pod y espere el rechazo.
