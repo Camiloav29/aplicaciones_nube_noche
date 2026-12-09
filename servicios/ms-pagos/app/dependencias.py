@@ -1,7 +1,7 @@
 """Alias de inyección de dependencias con ``Annotated``: autenticación,
 autorización por ámbito, mamparo y armado del caso de uso."""
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Annotated
 
 import httpx
@@ -57,7 +57,7 @@ async def usuario_actual(cred: Credenciales, config: ConfigDep) -> Usuario:
 UsuarioActual = Annotated[Usuario, Depends(usuario_actual)]
 
 
-def requiere_ambito(ambito: str) -> Callable[..., Usuario]:
+def requiere_ambito(ambito: str) -> Callable[..., Awaitable[Usuario]]:
     """Fábrica de dependencias: la política se declara UNA vez y se reutiliza.
 
     401 = no sé quién eres (sin token o token inválido).

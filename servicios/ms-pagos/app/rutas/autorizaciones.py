@@ -1,8 +1,8 @@
 """Rutas de autorizaciones. Solo traducen HTTP ↔ caso de uso."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Header, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from app.dependencias import Mamparo, PuedeAnular, PuedeAutorizar, PuedeLeer, ServicioDep
@@ -12,16 +12,20 @@ from app.servicios.autorizaciones import SolicitudAutorizacion
 
 router = APIRouter(prefix="/api/v1/autorizaciones", tags=["autorizaciones"])
 
-ERRORES_SEGURIDAD = {
+# Tope del contrato para ``limite``: lo que el OpenAPI promete es lo que se acepta.
+PAGINA_MAXIMA = 100
+
+ERRORES_SEGURIDAD: dict[int | str, dict[str, Any]] = {
     401: {"description": "Falta el token o es inválido (cabecera WWW-Authenticate)"},
     403: {"description": "El token no tiene el ámbito requerido"},
 }
 
-ERRORES_POST = {
+ERRORES_POST: dict[int | str, dict[str, Any]] = {
     **ERRORES_SEGURIDAD,
+    400: {"description": "El cuerpo no es JSON válido"},
     402: {"description": "Pago rechazado (total mayor que PAGOS_MONTO_MAXIMO)"},
     404: {"description": "No existe el producto"},
-    409: {"description": "Stock insuficiente"},
+    409: {"description": "Stock insuficiente, o la misma Idempotency-Key está en curso"},
     502: {"description": "Una dependencia respondió mal"},
     503: {"description": "Dependencia no disponible o circuito abierto (Retry-After)"},
     504: {"description": "Una dependencia no respondió a tiempo"},
@@ -72,8 +76,25 @@ async def autorizar(
     return a_respuesta(autorizacion)
 
 
+PARAMETROS_LISTADO = frozenset({"estado", "sku", "limite", "desplazamiento"})
+
+
+def solo_parametros_conocidos(request: Request) -> None:
+    """Un parámetro desconocido (``?limit=5`` en vez de ``?limite=5``) es un error del
+    cliente: se responde 422 en lugar de ignorarlo en silencio (hallazgo de Schemathesis)."""
+    desconocidos = set(request.query_params) - PARAMETROS_LISTADO
+    if desconocidos:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"Parametros desconocidos: {sorted(desconocidos)}",
+        )
+
+
 @router.get(
-    "", response_model=list[AutorizacionRespuesta], responses={**ERRORES_SEGURIDAD, 422: {}}
+    "",
+    response_model=list[AutorizacionRespuesta],
+    responses={**ERRORES_SEGURIDAD, 422: {}},
+    dependencies=[Depends(solo_parametros_conocidos)],
 )
 async def listar(
     servicio: ServicioDep,
@@ -81,7 +102,7 @@ async def listar(
     response: Response,
     estado: EstadoTexto | None = None,
     sku: Annotated[str | None, Query(min_length=3, max_length=20)] = None,
-    limite: Annotated[int, Query(ge=1)] = 20,
+    limite: Annotated[int, Query(ge=1, le=PAGINA_MAXIMA)] = 20,
     desplazamiento: Annotated[int, Query(ge=0)] = 0,
 ) -> list[AutorizacionRespuesta]:
     """Listado filtrado y paginado; el total sin paginar va en ``X-Total-Count``."""

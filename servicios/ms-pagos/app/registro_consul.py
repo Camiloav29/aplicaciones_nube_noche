@@ -59,9 +59,7 @@ async def cancelar(http: httpx.AsyncClient, config: Configuracion) -> None:
     if not config.consul_url:
         return
     try:
-        await http.put(
-            f"{config.consul_url}/v1/agent/service/deregister/{id_instancia(config)}"
-        )
+        await http.put(f"{config.consul_url}/v1/agent/service/deregister/{id_instancia(config)}")
         log.info("consul_cancelado", id=id_instancia(config))
     except httpx.HTTPError as exc:
         log.warning("consul_no_cancelado", error=type(exc).__name__)

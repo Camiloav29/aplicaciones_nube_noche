@@ -8,8 +8,10 @@ prueba con pytest sin levantar servidor.
 import asyncio
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Protocol
+from typing import Protocol, cast
+from uuid import uuid4
 
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
@@ -21,6 +23,7 @@ from app.errores import (
     LimiteFueraDeRango,
     PagoRechazado,
     ProductoNoEncontrado,
+    SolicitudEnCurso,
     StockInsuficiente,
 )
 from app.repositorios.base import AlmacenIdempotencia, RepositorioAutorizaciones
@@ -36,7 +39,10 @@ def clasificar(exc: BaseException) -> str:
         return "sin_stock"
     if isinstance(exc, ProductoNoEncontrado):
         return "no_encontrado"
+    if isinstance(exc, SolicitudEnCurso):
+        return "en_curso"
     return "error_dependencia"
+
 
 DOS_DECIMALES = Decimal("0.01")
 
@@ -47,6 +53,10 @@ class FuentePrecios(Protocol):
 
 class FuenteDisponible(Protocol):
     async def disponible(self, sku: str) -> int: ...
+
+
+# Tiempo tras el cual una reserva sin autorización se considera huérfana.
+RESERVA_VENCE = timedelta(seconds=30)
 
 
 @dataclass(frozen=True)
@@ -126,20 +136,37 @@ class ServicioAutorizaciones:
         if clave_idempotencia is None:
             return ResultadoAutorizacion(await self._autorizar(solicitud, sub), repetida=False)
 
-        # El candado evita que dos reintentos simultáneos con la misma clave
-        # pasen ambos la búsqueda y creen dos autorizaciones.
+        # 1) El candado evita la carrera entre peticiones del mismo proceso.
+        # 2) La clave se RESERVA en la base antes de cobrar: si dos réplicas reciben
+        #    el mismo reintento, solo una gana el INSERT; la otra devuelve el pago
+        #    ya hecho o 409 «en curso». Así un rollout nunca duplica un cobro.
         async with self._idem.bloqueo(clave_idempotencia):
-            previa_id = await self._idem.buscar(clave_idempotencia)
-            if previa_id is not None:
-                previa = await self._repo.obtener(previa_id)
+            nuevo_id = str(uuid4())
+            duenio, reservada_en = await self._idem.reservar(clave_idempotencia, nuevo_id)
+            if duenio != nuevo_id:
+                previa = await self._repo.obtener(duenio)
                 if previa is not None:
                     return ResultadoAutorizacion(previa, repetida=True)
+                if datetime.now(UTC) - reservada_en < RESERVA_VENCE:
+                    raise SolicitudEnCurso()
+                # Reserva huérfana (el pod que la tomó murió antes de terminar):
+                # se libera y se toma de nuevo.
+                await self._idem.liberar(clave_idempotencia)
+                duenio, _ = await self._idem.reservar(clave_idempotencia, nuevo_id)
+                if duenio != nuevo_id:  # pragma: no cover - otra réplica ganó la nueva reserva
+                    raise SolicitudEnCurso()
 
-            autorizacion = await self._autorizar(solicitud, sub)
-            await self._idem.registrar(clave_idempotencia, autorizacion.autorizacion_id)
+            try:
+                autorizacion = await self._autorizar(solicitud, sub, nuevo_id)
+            except BaseException:
+                # Un 402, 409 o 503 no deja la clave tomada: el cliente puede reintentar.
+                await self._idem.liberar(clave_idempotencia)
+                raise
             return ResultadoAutorizacion(autorizacion, repetida=False)
 
-    async def _autorizar(self, solicitud: SolicitudAutorizacion, sub: str) -> Autorizacion:
+    async def _autorizar(
+        self, solicitud: SolicitudAutorizacion, sub: str, autorizacion_id: str | None = None
+    ) -> Autorizacion:
         precio, disponible = await self._consultar_dependencias(solicitud)
 
         # Regla 1: no se autoriza lo que no hay (solo si nadie reservó antes).
@@ -160,6 +187,8 @@ class ServicioAutorizaciones:
             medio_pago=solicitud.medio_pago,
             reserva_id=solicitud.reserva_id,
         )
+        if autorizacion_id is not None:
+            autorizacion.autorizacion_id = autorizacion_id
         await self._repo.guardar(autorizacion)
         # Auditoría: quién autorizó y cuándo (autorizada_por).
         await self._repo.agregar_evento(
@@ -187,7 +216,7 @@ class ServicioAutorizaciones:
             if isinstance(resultado, BaseException):
                 raise resultado
         precio, disponible = resultados
-        return precio, disponible
+        return cast(Decimal, precio), cast(int, disponible)
 
     async def obtener(self, autorizacion_id: str) -> Autorizacion:
         autorizacion = await self._repo.obtener(autorizacion_id)

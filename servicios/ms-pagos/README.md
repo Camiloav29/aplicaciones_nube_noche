@@ -9,9 +9,45 @@ Servicio **core con llamadas salientes**: autoriza el pago de un pedido antes de
 | Provee a | `ms-pedidos` |
 | Consume | `ms-catalogo`, `ms-inventario` |
 
+## Proyecto final (Corte 3): de código a Kubernetes
+
+> Evidencia real: el flujo **ms-pagos** de GitHub Actions (`.github/workflows/ms-pagos.yml`) construye, escanea y despliega en kind, y deja las salidas en el artefacto `evidencias-ms-pagos-kind`. Las cifras de abajo salen de esa ejecución.
+
+| Dimensión | Qué hay | Dónde |
+|---|---|---|
+| F1 · Imagen | Multietapa (`uv sync --frozen --no-dev`), `python:3.13-slim`, UID **10001**, `CMD` en forma exec, `HEALTHCHECK` sobre `/health/live`, versión fija `1.0.0`, `.dockerignore` | `Dockerfile`, `.dockerignore` |
+| F2 · Kubernetes | 3 réplicas, `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`), 3 sondas, `requests/limits`, `ConfigMap` + `Secret`, `Service` ClusterIP, `PodDisruptionBudget`, PostgreSQL propio | `k8s/` |
+| F3 · Pruebas | Unitarias con dobles en memoria, integración con `httpx.AsyncClient` + `ASGITransport`, contrato con **Schemathesis**, idempotencia entre réplicas (SQLite y **PostgreSQL** real en CI), 409 con contenido | `tests/test_p3_*.py` |
+| F4 · Calidad y CI | ruff, mypy, bandit, pip-audit sin hallazgos; cobertura de **ramas** ≥ 80 % (medida: 98 %); construir → trivy → publicar en GHCR por SHA | `.github/workflows/ms-pagos.yml` |
+| F5 · Operación | Locust (p50/p95/p99 frente al SLO), caos con `kubectl delete pod`, circuito abierto y recuperación, readiness sin reinicios | `scripts/evidencias-k8s.sh`, `carga/locustfile.py` |
+| F6 · Decisiones | [ADR-P3-01 · Reservar la Idempotency-Key en la base compartida](docs/adr/ADR-P3-01-reserva-idempotencia.md) · [ADR-P3-02 · Apagado elegante de 25 s](docs/adr/ADR-P3-02-apagado-elegante.md) | `docs/adr/` |
+
+### De cero a clúster (comandos exactos)
+
+Requiere Docker, kind, kubectl y `make` (en Windows: Git Bash o WSL).
+
+```bash
+cd servicios/ms-pagos
+make cluster              # kind create cluster --name andino + namespace mercadoandino
+make desplegar            # construye las imágenes, kind load, Secret aleatorio, PostgreSQL, simuladores y ms-pagos
+make probar               # pytest con cobertura de ramas >= 80 %, en orden fijo y aleatorio
+make calidad              # ruff, mypy, bandit, pip-audit
+make imagen VERSION=1.0.1 && kind load docker-image mercadoandino/ms-pagos:1.0.1 --name andino
+make evidencias           # rollout/undo con carga, caos, Locust, SLI desde /metrics, circuito y readiness
+```
+
+`k8s/pruebas/` despliega **dobles de prueba** con los mismos nombres de Service que los servicios reales (`ms-catalogo`, `ms-inventario`) y un emisor de tokens RS256 que reemplaza a Keycloak. Cuando A01, A02 y A08 estén en el clúster, ms-pagos no cambia nada: solo se dejan de aplicar esos dobles y se apunta `PAGOS_JWKS_URL` a Keycloak.
+
+### Decisiones que el revisor debe conocer
+
+- **Un rollout nunca duplica un cobro.** Durante un `RollingUpdate` conviven pods viejos y nuevos, y un reintento puede caer en otro pod. Antes, el candado era solo de proceso. Ahora la `Idempotency-Key` se **reserva en PostgreSQL antes de cobrar**: la clave primaria decide qué pod se queda con ella; el otro devuelve el mismo pago o `409` con `Retry-After: 1`. Si el cobro falla (402, 409, 503), la reserva se libera. Prueba: `tests/test_p3_idempotencia_replicas.py` (dos «pods» contra la misma base, también con PostgreSQL real en CI).
+- **Apagado elegante.** `terminationGracePeriodSeconds: 30` = `preStop` 5 s (el Service deja de enviar tráfico) + `PAGOS_APAGADO_SEGUNDOS=20` (uvicorn termina las autorizaciones en curso) + 5 s de margen. Con `CMD` en forma exec, Python es el PID 1 y recibe el `SIGTERM`.
+- **Liveness no toca la base; readiness sí.** Con PostgreSQL caído, los 3 pods quedan `NotReady` (salen del Service) y `RESTARTS` no cambia: reiniciarlos no arreglaría la base.
+- **Schemathesis encontró 3 defectos reales**, ya corregidos: un SKU con caracteres de control producía **500** (ahora `pattern` en el esquema y `quote()` en la URL); el listado ignoraba parámetros desconocidos (`?limit=` en vez de `?limite=`, ahora 422); y `limite` no tenía máximo en el contrato (ahora `le=100`).
+
 ## Estado
 
-### Parcial 2 (en curso)
+### Parcial 2 (entregado)
 
 - [x] D1 · CRUD: listado filtrado con `X-Total-Count`, `/eventos` de auditoría, anulación idempotente con un solo evento y `DELETE` → `405` con `Allow`
 - [x] D2 · Persistencia: repositorio SQL (SQLModel + SQLite) para autorizaciones, eventos y claves de idempotencia; la idempotencia sobrevive al reinicio; `/health/ready` toca la base
@@ -138,16 +174,19 @@ uv run python -m app                    # puerto de PUERTO_SERVICIO (defecto 800
 ## Pruebas
 
 ```bash
-uv run pytest -q
+uv run pytest -q                                  # rápido
+make probar                                       # con cobertura de ramas, orden fijo y aleatorio
 ```
 
 ## Docker
 
 ```bash
-docker build -t ms-pagos .
-docker run --rm -p 8004:8004 -e PAGOS_ENTORNO=dev ms-pagos
+docker build -t mercadoandino/ms-pagos:1.0.0 .
+docker image ls mercadoandino/ms-pagos            # < 250 MB
+docker run --rm --entrypoint id mercadoandino/ms-pagos:1.0.0 -u   # 10001
+docker run --rm -p 8004:8004 -e PAGOS_ENTORNO=local -e PAGOS_SEGURIDAD_ACTIVA=false mercadoandino/ms-pagos:1.0.0
 # otro puerto, sin recompilar:
-docker run --rm -p 8014:8014 -e PUERTO_SERVICIO=8014 ms-pagos
+docker run --rm -p 8014:8014 -e PUERTO_SERVICIO=8014 -e PAGOS_ENTORNO=local -e PAGOS_SEGURIDAD_ACTIVA=false mercadoandino/ms-pagos:1.0.0
 ```
 
 ## Configuración

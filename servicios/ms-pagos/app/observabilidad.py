@@ -14,7 +14,8 @@ Los proveedores de OpenTelemetry son globales y solo se fijan una vez por proces
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, MutableMapping
+from typing import Any
 
 import structlog
 from fastapi import FastAPI, Request, Response
@@ -43,7 +44,9 @@ _proveedor_metricas: MeterProvider | None = None
 # --- Registros ------------------------------------------------------------------
 
 
-def _censurar(_logger, _metodo, evento: dict) -> dict:
+def _censurar(
+    _logger: Any, _metodo: str, evento: MutableMapping[str, Any]
+) -> MutableMapping[str, Any]:
     for clave in list(evento):
         if clave.lower() in CLAVES_PROHIBIDAS:
             evento[clave] = "***"

@@ -20,7 +20,7 @@ from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
-from sqlmodel import Field, Session, SQLModel, create_engine, func, select
+from sqlmodel import Field, Session, SQLModel, col, create_engine, func, select
 
 from app.dominio import Autorizacion, EstadoAutorizacion, Evento
 
@@ -162,7 +162,7 @@ class RepositorioAutorizacionesSQL:
                 consulta = consulta.where(AutorizacionTabla.sku == sku)
             total = s.exec(select(func.count()).select_from(consulta.subquery())).one()
             filas = s.exec(
-                consulta.order_by(AutorizacionTabla.creada_en.desc())
+                consulta.order_by(col(AutorizacionTabla.creada_en).desc())
                 .offset(desplazamiento)
                 .limit(limite)
             ).all()
@@ -191,7 +191,7 @@ class RepositorioAutorizacionesSQL:
             filas = s.exec(
                 select(EventoTabla)
                 .where(EventoTabla.autorizacion_id == autorizacion_id)
-                .order_by(EventoTabla.id)
+                .order_by(col(EventoTabla.id))
             ).all()
             return [
                 Evento(
@@ -208,12 +208,13 @@ class RepositorioAutorizacionesSQL:
 
     def _verificar(self) -> None:
         with Session(self._motor) as s:
-            s.exec(text("SELECT 1"))
+            s.connection().execute(text("SELECT 1"))
 
 
 class AlmacenIdempotenciaSQL:
-    """Claves en la base. El candado sigue siendo por proceso (``asyncio.Lock``);
-    entre réplicas, la clave primaria impide registrar la misma clave dos veces."""
+    """Claves en la base. El candado evita la carrera dentro de un proceso
+    (``asyncio.Lock``); entre réplicas la decide la clave primaria: la clave se
+    **reserva antes** de autorizar, así dos pods nunca cobran dos veces."""
 
     def __init__(self, motor: Engine) -> None:
         self._motor = motor
@@ -227,22 +228,38 @@ class AlmacenIdempotenciaSQL:
             fila = s.get(ClaveIdempotenciaTabla, clave)
             return fila.autorizacion_id if fila else None
 
-    async def registrar(self, clave: str, autorizacion_id: str) -> None:
-        await asyncio.to_thread(self._registrar, clave, autorizacion_id)
+    async def reservar(self, clave: str, autorizacion_id: str) -> tuple[str, datetime]:
+        return await asyncio.to_thread(self._reservar, clave, autorizacion_id)
 
-    def _registrar(self, clave: str, autorizacion_id: str) -> None:
+    def _reservar(self, clave: str, autorizacion_id: str) -> tuple[str, datetime]:
+        """INSERT atómico: la clave primaria decide qué réplica se queda con la clave."""
+        ahora = datetime.now(UTC)
         with Session(self._motor) as s:
             s.add(
                 ClaveIdempotenciaTabla(
-                    clave=clave,
-                    autorizacion_id=autorizacion_id,
-                    creada_en=datetime.now(UTC),
+                    clave=clave, autorizacion_id=autorizacion_id, creada_en=ahora
                 )
             )
             try:
                 s.commit()
+                return autorizacion_id, ahora
             except IntegrityError:
-                s.rollback()  # otra réplica registró la clave primero: se conserva la suya
+                s.rollback()  # otra réplica la reservó primero: se devuelve la suya
+        with Session(self._motor) as s:
+            fila = s.get(ClaveIdempotenciaTabla, clave)
+            if fila is None:  # pragma: no cover - liberada justo entre las dos lecturas
+                return self._reservar(clave, autorizacion_id)
+            return fila.autorizacion_id, _utc(fila.creada_en)
+
+    async def liberar(self, clave: str) -> None:
+        await asyncio.to_thread(self._liberar, clave)
+
+    def _liberar(self, clave: str) -> None:
+        with Session(self._motor) as s:
+            fila = s.get(ClaveIdempotenciaTabla, clave)
+            if fila is not None:
+                s.delete(fila)
+                s.commit()
 
     def bloqueo(self, clave: str) -> asyncio.Lock:
         return self._bloqueos.setdefault(clave, asyncio.Lock())

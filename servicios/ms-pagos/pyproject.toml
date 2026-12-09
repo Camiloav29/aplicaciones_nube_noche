@@ -22,15 +22,55 @@ dependencies = [
     "pydantic-settings>=2.6",
     "structlog>=24.4",
     "uvicorn[standard]>=0.32",
+    "psycopg[binary]>=3.2",
 ]
 
 [dependency-groups]
+carga = [
+    "locust>=2.48.0",
+]
 dev = [
+    "bandit>=1.9.4",
+    "mypy>=2.4.1",
+    "pip-audit>=2.10.1",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
+    "pytest-cov>=7.1.0",
+    "pytest-randomly>=5.1.0",
+    "ruff>=0.17.6",
+    "schemathesis>=4",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC"]
+ignore = ["S104"]  # 0.0.0.0 es intencional dentro del contenedor
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "B017"]
+"app/clientes/base.py" = ["E501"]  # tabla de la documentación
+"carga/**" = ["S311"]
+"pruebas-k8s/**" = ["S105"]
+
+[tool.mypy]
+python_version = "3.13"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv"]
+skips = ["B104"]
+
+[tool.coverage.run]
+branch = true
+source = ["app"]
+omit = ["app/__main__.py"]

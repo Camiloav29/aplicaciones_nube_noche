@@ -100,7 +100,8 @@ def test_metricas_con_nombres_exactos_y_resultado(cliente_con):
 def test_metricas_sin_atributos_de_alta_cardinalidad(cliente_con):
     c = cliente_con()
     c.post(URL, json=VALIDA)
-    lineas = [l for l in c.get("/metrics").text.splitlines() if l.startswith("pagos_")]
+    texto = c.get("/metrics").text
+    lineas = [x for x in texto.splitlines() if x.startswith("pagos_")]
     assert lineas
     for linea in lineas:
         assert not re.search(r"sku=|autorizacion_id=|usuario=|trace_id=|sub=", linea), linea

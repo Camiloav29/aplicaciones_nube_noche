@@ -14,7 +14,6 @@ Reglas (CONVENCIONES-P2 §5 y ficha A03):
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import TypeVar
 
 import httpx
 import pybreaker
@@ -27,8 +26,6 @@ from tenacity import (
 )
 
 from app.errores import DependenciaNoDisponible, DependenciaSinRespuesta, SistemaSaturado
-
-T = TypeVar("T")
 
 # Errores de red reintentables (no incluyen respuestas HTTP del negocio).
 ERRORES_REINTENTABLES = (
@@ -55,7 +52,7 @@ def crear_breaker(nombre: str, fallos: int, reset_segundos: float) -> pybreaker.
     )
 
 
-async def consultar_con_resiliencia(
+async def consultar_con_resiliencia[T](
     servicio: str,
     breaker: pybreaker.CircuitBreaker,
     operacion: Callable[[], Awaitable[T]],

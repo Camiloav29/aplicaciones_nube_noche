@@ -27,6 +27,7 @@ from app.errores import (
     PagoRechazado,
     ProductoNoEncontrado,
     SistemaSaturado,
+    SolicitudEnCurso,
     StockInsuficiente,
 )
 from app.observabilidad import (
@@ -36,13 +37,13 @@ from app.observabilidad import (
     configurar_trazas,
     instalar_correlacion,
 )
-from app.resiliencia import Mamparo, crear_breaker
 from app.repositorios.memoria import AlmacenIdempotenciaMemoria, RepositorioAutorizacionesMemoria
 from app.repositorios.sql import (
     AlmacenIdempotenciaSQL,
     RepositorioAutorizacionesSQL,
     crear_motor,
 )
+from app.resiliencia import Mamparo, crear_breaker
 from app.rutas import autorizaciones, salud
 
 VERSION = VERSION_SERVICIO
@@ -127,6 +128,7 @@ def crear_app() -> FastAPI:
         ProductoNoEncontrado: 404,
         AutorizacionNoEncontrada: 404,
         StockInsuficiente: 409,
+        SolicitudEnCurso: 409,
         LimiteFueraDeRango: 422,
         DependenciaRespondioMal: 502,
         DependenciaNoDisponible: 503,

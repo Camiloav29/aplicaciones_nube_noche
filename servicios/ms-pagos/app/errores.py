@@ -122,6 +122,20 @@ class AccesoDenegadoPorDependencia(ErrorDominio):
         self.servicio = servicio
 
 
+class SolicitudEnCurso(ErrorDominio):
+    """Otra réplica está procesando la misma ``Idempotency-Key`` → 409.
+
+    El cliente reintenta tras ``Retry-After`` y recibe el mismo pago: nunca dos cobros.
+    """
+
+    def __init__(self, reintentar_en: int = 1) -> None:
+        super().__init__("Ya hay una autorizacion en curso con esa Idempotency-Key")
+        self.reintentar_en = reintentar_en
+
+    def encabezados(self) -> dict[str, str]:
+        return {"Retry-After": str(self.reintentar_en)}
+
+
 class SistemaSaturado(ErrorDominio):
     """Mamparo lleno: se rechaza rápido para proteger al resto del servicio → 503."""
 

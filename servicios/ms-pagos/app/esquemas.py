@@ -29,7 +29,9 @@ class AutorizacionCrear(BaseModel):
 
     model_config = ConfigDict(extra="ignore")  # ley de Postel: tolerante con lo que recibe
 
-    sku: str = Field(min_length=3, max_length=20, examples=["CAF-001"])
+    # Solo letras, dígitos y guion: el SKU viaja en la URL hacia catálogo e inventario.
+    # Encontrado por Schemathesis: un SKU con caracteres de control producía un 500.
+    sku: str = Field(min_length=3, max_length=20, pattern=r"^[A-Za-z0-9-]+$", examples=["CAF-001"])
     unidades: int = Field(ge=1, le=1000, examples=[2])
     medio_pago: Literal["tarjeta", "pse", "efectivo"]
     reserva_id: str | None = Field(

@@ -7,6 +7,7 @@ normal se usa ``sql.py`` para que los datos sobrevivan a un reinicio.
 import asyncio
 from collections import defaultdict
 from dataclasses import replace
+from datetime import UTC, datetime
 
 from app.dominio import Autorizacion, EstadoAutorizacion, Evento
 
@@ -52,14 +53,18 @@ class RepositorioAutorizacionesMemoria:
 
 class AlmacenIdempotenciaMemoria:
     def __init__(self) -> None:
-        self._claves: dict[str, str] = {}
+        self._claves: dict[str, tuple[str, datetime]] = {}
         self._bloqueos: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def buscar(self, clave: str) -> str | None:
-        return self._claves.get(clave)
+        fila = self._claves.get(clave)
+        return fila[0] if fila else None
 
-    async def registrar(self, clave: str, autorizacion_id: str) -> None:
-        self._claves.setdefault(clave, autorizacion_id)
+    async def reservar(self, clave: str, autorizacion_id: str) -> tuple[str, datetime]:
+        return self._claves.setdefault(clave, (autorizacion_id, datetime.now(UTC)))
+
+    async def liberar(self, clave: str) -> None:
+        self._claves.pop(clave, None)
 
     def bloqueo(self, clave: str) -> asyncio.Lock:
         return self._bloqueos[clave]

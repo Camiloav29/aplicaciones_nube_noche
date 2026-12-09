@@ -6,6 +6,7 @@ Hay dos implementaciones intercambiables por configuración
 """
 
 import asyncio
+from datetime import datetime
 from typing import Protocol
 
 from app.dominio import Autorizacion, EstadoAutorizacion, Evento
@@ -46,7 +47,17 @@ class AlmacenIdempotencia(Protocol):
         """Devuelve el ``autorizacion_id`` ya creado con esa clave, o ``None``."""
         ...
 
-    async def registrar(self, clave: str, autorizacion_id: str) -> None: ...
+    async def reservar(self, clave: str, autorizacion_id: str) -> tuple[str, datetime]:
+        """Reserva la clave ANTES de autorizar (operación atómica en la base).
+
+        Devuelve ``(dueño, reservada_en)``: si el dueño es ``autorizacion_id`` la reserva
+        es de quien llama; si no, otra réplica la tomó primero.
+        """
+        ...
+
+    async def liberar(self, clave: str) -> None:
+        """Borra la reserva cuando la autorización falló, para que el cliente pueda reintentar."""
+        ...
 
     def bloqueo(self, clave: str) -> asyncio.Lock:
         """Candado por clave: dos reintentos simultáneos no crean dos autorizaciones."""

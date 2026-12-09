@@ -11,7 +11,13 @@ from app.config import get_configuracion
 
 def main() -> None:
     config = get_configuracion()
-    uvicorn.run("app.main:app", host=config.host, port=config.puerto)
+    uvicorn.run(
+        "app.main:app",
+        host=config.host,
+        port=config.puerto,
+        timeout_graceful_shutdown=config.apagado_segundos,
+        proxy_headers=False,
+    )
 
 
 if __name__ == "__main__":

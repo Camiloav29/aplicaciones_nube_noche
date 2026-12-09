@@ -35,7 +35,7 @@ class Configuracion(BaseSettings):
     # Persistencia (Parcial 2, CONVENCIONES-P2 §3)
     tipo_repositorio: Literal["memoria", "sql"] = "sql"
     url_bd: str = "sqlite:///./data/ms-pagos.db"
-    pagina_tamano_maximo: int = Field(default=100, ge=1, le=200)
+    pagina_tamano_maximo: int = Field(default=100, ge=1, le=100)
 
     # Seguridad (Parcial 2, semana 7). Nada de esto va fijo en el código.
     seguridad_activa: bool = True
@@ -72,6 +72,11 @@ class Configuracion(BaseSettings):
         le=65535,
         validation_alias=AliasChoices("PUERTO_SERVICIO", "PAGOS_PUERTO"),
     )
+
+    # Apagado elegante: al recibir SIGTERM, uvicorn deja de aceptar conexiones y
+    # espera hasta este tiempo a que terminen las autorizaciones en curso.
+    # Debe ser menor que terminationGracePeriodSeconds del Deployment (k8s/).
+    apagado_segundos: int = Field(default=20, ge=1, le=120)
 
     # Cliente HTTP (CONVENCIONES §8)
     timeout_connect: float = Field(default=2.0, gt=0)

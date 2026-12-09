@@ -98,7 +98,11 @@ async def test_eventos_y_claves_en_sql():
         (EstadoAutorizacion.ANULADA, "omar"),
     ]
 
-    await idem.registrar("k1", a.autorizacion_id)
-    await idem.registrar("k1", "otro-id")  # la primera gana (clave primaria)
+    duenio, _ = await idem.reservar("k1", a.autorizacion_id)
+    assert duenio == a.autorizacion_id
+    duenio, _ = await idem.reservar("k1", "otro-id")  # la primera gana (clave primaria)
+    assert duenio == a.autorizacion_id
     assert await idem.buscar("k1") == a.autorizacion_id
     assert await idem.buscar("k2") is None
+    await idem.liberar("k1")
+    assert await idem.buscar("k1") is None
