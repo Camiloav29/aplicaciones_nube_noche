@@ -4,6 +4,7 @@ import asyncio
 import time
 
 import httpx
+import pytest
 
 from tests.conftest import dependencias_sanas
 
@@ -170,3 +171,40 @@ def test_lectura_lenta_agota_presupuesto_y_responde_504(cliente_con, monkeypatch
     r = cliente_con(lectura_lenta).post(URL, json=VALIDA)
     assert r.status_code == 504
     assert r.json()["detail"] == "ms-inventario no respondio"
+
+
+async def test_presupuesto_agotado_cuenta_como_fallo_y_abre_el_circuito():
+    """Hallazgo del experimento en kind: una dependencia que no rechaza la conexión,
+    solo la deja colgada, agota el presupuesto (TimeoutError). Eso también es una
+    falla de la dependencia y debe abrir el circuito, para responder en milisegundos."""
+    import asyncio as _asyncio
+
+    import pybreaker
+
+    from app.errores import DependenciaNoDisponible, DependenciaSinRespuesta
+    from app.resiliencia import consultar_con_resiliencia, crear_breaker
+
+    breaker = crear_breaker("ms-inventario", fallos=2, reset_segundos=30)
+
+    async def colgada():
+        await _asyncio.sleep(1)
+
+    # 1.er fallo: se agotó el presupuesto → 504.
+    with pytest.raises(DependenciaSinRespuesta):
+        await consultar_con_resiliencia(
+            "ms-inventario", breaker, colgada, intentos=1, presupuesto_segundos=0.05
+        )
+    # 2.º fallo: llega al umbral; pybreaker abre el circuito en esa misma llamada → 503.
+    with pytest.raises(DependenciaNoDisponible):
+        await consultar_con_resiliencia(
+            "ms-inventario", breaker, colgada, intentos=1, presupuesto_segundos=0.05
+        )
+    assert breaker.current_state == pybreaker.STATE_OPEN
+    # Con el circuito abierto ya no se espera el presupuesto: responde al instante.
+    inicio = _asyncio.get_running_loop().time()
+    with pytest.raises(DependenciaNoDisponible) as error:
+        await consultar_con_resiliencia(
+            "ms-inventario", breaker, colgada, intentos=1, presupuesto_segundos=0.05
+        )
+    assert error.value.circuito_abierto
+    assert _asyncio.get_running_loop().time() - inicio < 0.02

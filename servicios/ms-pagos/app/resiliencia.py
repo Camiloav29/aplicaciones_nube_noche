@@ -40,7 +40,10 @@ def es_falla_del_servidor(exc: BaseException) -> bool:
     """Qué cuenta como fallo para el cortocircuito: red, timeouts y 5xx. NO los 4xx."""
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code >= 500
-    return isinstance(exc, httpx.TransportError)
+    # TimeoutError = se agotó el presupuesto total (asyncio.timeout). Hallazgo en kind:
+    # con ms-inventario en 0 réplicas la conexión no se rechaza, se queda esperando, y
+    # ese caso no contaba como fallo: el circuito nunca se abría (8 intentos de ~3 s).
+    return isinstance(exc, (httpx.TransportError, TimeoutError))
 
 
 def crear_breaker(nombre: str, fallos: int, reset_segundos: float) -> pybreaker.CircuitBreaker:

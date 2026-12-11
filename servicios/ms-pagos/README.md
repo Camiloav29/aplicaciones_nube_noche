@@ -22,6 +22,21 @@ Servicio **core con llamadas salientes**: autoriza el pago de un pedido antes de
 | F5 · Operación | Locust (p50/p95/p99 frente al SLO), caos con `kubectl delete pod`, circuito abierto y recuperación, readiness sin reinicios | `scripts/evidencias-k8s.sh`, `carga/locustfile.py` |
 | F6 · Decisiones | [ADR-P3-01 · Reservar la Idempotency-Key en la base compartida](docs/adr/ADR-P3-01-reserva-idempotencia.md) · [ADR-P3-02 · Apagado elegante de 25 s](docs/adr/ADR-P3-02-apagado-elegante.md) | `docs/adr/` |
 
+### Resultados medidos (CI, corrida del 10 de diciembre, commit 867b5de)
+
+Salidas completas en [`evidencias/`](evidencias/), copiadas del job «Despliegue en kind y evidencias».
+
+| Prueba | Resultado |
+|---|---|
+| Imagen | < 250 MB, `id -u` = 10001, trivy sin CVE CRITICAL/HIGH con parche, publicada en GHCR por SHA |
+| Seguridad dentro del clúster | sin token **401**, sin ámbito **403**, con `pagos:autorizar` **201** (token propagado a inventario) |
+| `set image 1.0.1` + `rollout undo` con 30 usuarios | **24 647** peticiones, **0 fallos, 0 respuestas 5xx**; p95 21 ms |
+| Caos: `kubectl delete pod` con 30 usuarios | 3/3 réplicas listas de nuevo a los **8 s**; 14 906 peticiones, **0 fallos** |
+| Locust, 50 usuarios, 3 min | **45 810** peticiones, 0 fallos; p50 **10 ms**, p95 **90 ms**, p99 **180 ms** → cumple p95 < 300 ms |
+| SLI desde `/metrics` (3 réplicas) | latencia 99,923 % bajo 300 ms (objetivo 95 %); disponibilidad 100 % sin 5xx (objetivo 99,8 %) |
+| PostgreSQL en 0 réplicas | pods `NotReady`, `REINICIOS` sin cambio; vuelven solos |
+| Circuito con inventario en 0 réplicas | **Hallazgo:** el circuito no se abrió en 8 intentos (~3 s cada uno). Con 0 réplicas la conexión no se rechaza: se queda colgada hasta agotar el presupuesto (`TimeoutError`), y ese caso no contaba como fallo. **Corregido** en `app/resiliencia.py` con la prueba `test_presupuesto_agotado_cuenta_como_fallo_y_abre_el_circuito`. Con inventario de vuelta: 201 en 14 ms |
+
 ### De cero a clúster (comandos exactos)
 
 Requiere Docker, kind, kubectl y `make` (en Windows: Git Bash o WSL).
