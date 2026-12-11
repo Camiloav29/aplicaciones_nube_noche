@@ -16,7 +16,16 @@ RUN uv sync --frozen --no-dev
 FROM python:3.13-slim AS runtime
 ARG VERSION=1.0.0
 LABEL org.opencontainers.image.title="ms-pagos" org.opencontainers.image.version="${VERSION}"
-RUN groupadd -g 10001 andino \
+# 1) Parches de seguridad de Debian (trivy marcó libc, openssl y zstd con versión corregida).
+# 2) Se quita pip: no se usa en ejecución y trae copias propias (vendored) de urllib3,
+#    msgpack y setuptools con CVE altas. Menos piezas, menos superficie de ataque.
+# 3) Usuario propio UID 10001.
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/* \
+ && python -m pip uninstall -y pip \
+ && rm -rf /usr/local/lib/python3.13/ensurepip \
+ && groupadd -g 10001 andino \
  && useradd -u 10001 -g andino -m -s /usr/sbin/nologin andino \
  && mkdir -p /app/data && chown andino:andino /app/data
 WORKDIR /app

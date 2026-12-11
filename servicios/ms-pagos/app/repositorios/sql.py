@@ -85,8 +85,23 @@ def crear_motor(url: str) -> Engine:
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
 
-    SQLModel.metadata.create_all(motor)
+    _crear_tablas(motor)
     return motor
+
+
+def _crear_tablas(motor: Engine) -> None:
+    """Crea las tablas si no existen.
+
+    En Kubernetes arrancan 3 réplicas a la vez contra la misma base: sin cuidado, dos
+    ``CREATE TABLE`` simultáneos chocan en PostgreSQL y un pod se reinicia. Un candado
+    consultivo de transacción hace que las réplicas creen las tablas una por una.
+    """
+    if motor.dialect.name == "postgresql":
+        with motor.begin() as conexion:
+            conexion.execute(text("SELECT pg_advisory_xact_lock(8004)"))
+            SQLModel.metadata.create_all(conexion)
+    else:
+        SQLModel.metadata.create_all(motor)
 
 
 def _utc(fecha: datetime) -> datetime:
