@@ -3,7 +3,9 @@
 
 # Etapa 1: dependencias con uv. Se descarta al terminar (no llega a la imagen final).
 FROM ghcr.io/astral-sh/uv:0.9-python3.13-bookworm-slim AS build
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+# Sin precompilar .pyc: ahorra ~28 MB (límite 250 MB). Con readOnlyRootFilesystem
+# Python compila en memoria al arrancar; cuesta milisegundos en el arranque.
+ENV UV_COMPILE_BYTECODE=0 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 # Primero solo el manifiesto: esta capa se reutiliza mientras no cambien las dependencias.
 COPY pyproject.toml uv.lock ./

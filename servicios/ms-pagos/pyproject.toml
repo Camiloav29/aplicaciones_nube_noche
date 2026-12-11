@@ -21,7 +21,9 @@ dependencies = [
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
     "structlog>=24.4",
-    "uvicorn[standard]>=0.32",
+    "uvicorn>=0.32",
+    "httptools>=0.6",
+    "uvloop>=0.21",
     "psycopg[binary]>=3.2",
 ]
 
